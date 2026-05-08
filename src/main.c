@@ -4,7 +4,7 @@
 #include "components/dashboard.h"
 
 int main(void) {
-    Agents agents = init_agents(100000);
+    Agents agents = init_agents(200000);
 
     if (agents == NULL) {
         fprintf(stderr, "Errore creazione agenti\n");
