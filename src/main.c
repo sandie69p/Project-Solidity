@@ -1,5 +1,7 @@
 #include <stdio.h>
-#include "adt.h"
+
+#include "components/adt.h"
+#include "components/dashboard.h"
 
 int main(void) {
     Agents agents = init_agents(100000);
@@ -17,12 +19,10 @@ int main(void) {
         return 1;
     }
 
-    simulate_market(agents, coin, 1000, "market.csv");
+    run_dashboard(agents, coin);
 
     free_btec(coin);
     free_agents(agents);
-
-    printf("Simulazione completata. File generato: market.csv\n");
 
     return 0;
 }

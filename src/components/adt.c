@@ -69,6 +69,10 @@ struct BTEc {
 
     double liquidity;
     double price_sensitivity;
+
+    double last_buy_volume;
+    double last_sell_volume;
+    double last_sentiment;
 };
 
 static double random01(void) {
@@ -126,7 +130,6 @@ Agents init_agents(size_t count) {
         double capital = generate_capital();
 
         agents->users[i].id = i;
-
         agents->users[i].coin = 0.0;
         agents->users[i].stable = capital;
         agents->users[i].avg_buy_price = 0.0;
@@ -164,13 +167,15 @@ BTEc init_btec(void) {
     coin->liquidity = MARKET_LIQUIDITY;
     coin->price_sensitivity = PRICE_SENSITIVITY;
 
+    coin->last_buy_volume = 0.0;
+    coin->last_sell_volume = 0.0;
+    coin->last_sentiment = 0.0;
+
     return coin;
 }
 
 void free_agents(Agents agents) {
-    if (agents == NULL) {
-        return;
-    }
+    if (agents == NULL) return;
 
     free(agents->users);
     free(agents);
@@ -191,21 +196,10 @@ static double get_profit_ratio(struct User *u, double price) {
 static double get_market_sentiment(void) {
     double event = random01();
 
-    if (event < 0.01) {
-        return random_range(0.50, 1.20);
-    }
-
-    if (event < 0.03) {
-        return random_range(0.15, 0.50);
-    }
-
-    if (event < 0.05) {
-        return random_range(-0.50, -0.15);
-    }
-
-    if (event < 0.06) {
-        return random_range(-1.20, -0.50);
-    }
+    if (event < 0.01) return random_range(0.50, 1.20);
+    if (event < 0.03) return random_range(0.15, 0.50);
+    if (event < 0.05) return random_range(-0.50, -0.15);
+    if (event < 0.06) return random_range(-1.20, -0.50);
 
     return random_range(-0.05, 0.05);
 }
@@ -217,7 +211,6 @@ static double buy_coin(struct User *u, BTEc coin, double amount_stable) {
 
     double fee = amount_stable * coin->buy_fee;
     double net_stable = amount_stable - fee;
-
     double bought_coin = net_stable / coin->price;
 
     if (coin->circulating_supply + bought_coin > coin->total_supply) {
@@ -237,7 +230,7 @@ static double buy_coin(struct User *u, BTEc coin, double amount_stable) {
         u->avg_buy_price = (old_value + new_value) / u->coin;
     }
 
-    return fee;
+    return amount_stable;
 }
 
 static double sell_coin(struct User *u, BTEc coin, double amount_coin) {
@@ -264,139 +257,139 @@ static double sell_coin(struct User *u, BTEc coin, double amount_coin) {
         u->avg_buy_price = 0.0;
     }
 
-    return fee;
+    return gross_stable;
 }
 
-void simulate_market(Agents agents, BTEc coin, size_t ticks, const char *csv_path) {
+void simulate_hidden_events(Agents agents, BTEc coin, size_t events) {
     if (agents == NULL || agents->users == NULL || coin == NULL) {
         return;
     }
 
-    FILE *csv = fopen(csv_path, "w");
+    double buy_volume = 0.0;
+    double sell_volume = 0.0;
+    double sentiment = get_market_sentiment();
 
-    if (csv == NULL) {
-        fprintf(stderr, "Errore apertura file CSV\n");
-        return;
+    for (size_t e = 0; e < events; e++) {
+        size_t index = (size_t)(random01() * agents->count);
+
+        if (index >= agents->count) {
+            index = agents->count - 1;
+        }
+
+        struct User *u = &agents->users[index];
+
+        double profit = get_profit_ratio(u, coin->price);
+
+        double sell_prob = SELL_BASE_PROB;
+
+        if (u->coin > 0.0) {
+            double greed_effect = sigmoid(8.0 * (profit - 0.20)) * u->greed;
+            double fear_effect = sigmoid(10.0 * (-profit - 0.25)) * u->fear;
+            double bad_news_effect = sigmoid(-4.0 * sentiment) * u->fear;
+
+            sell_prob += 0.45 * greed_effect;
+            sell_prob += 0.35 * fear_effect;
+            sell_prob += 0.20 * bad_news_effect;
+        }
+
+        sell_prob = clamp(sell_prob, 0.0, 0.95);
+
+        double buy_prob = BUY_BASE_PROB;
+
+        if (u->stable > 0.0) {
+            double fomo_effect = sigmoid(4.0 * profit) * u->risk;
+            double good_news_effect = sigmoid(4.0 * sentiment) * u->interest;
+
+            buy_prob += 0.20 * fomo_effect;
+            buy_prob += 0.25 * good_news_effect;
+            buy_prob *= u->interest;
+        }
+
+        buy_prob = clamp(buy_prob, 0.0, 0.80);
+
+        if (u->coin > 0.0 && random01() < sell_prob) {
+            double sell_fraction = random01() * MAX_SELL_FRACTION;
+            double amount_coin = u->coin * sell_fraction;
+            sell_volume += sell_coin(u, coin, amount_coin);
+        } else if (u->stable > 0.0 && random01() < buy_prob) {
+            double buy_fraction = random01() * MAX_BUY_FRACTION;
+            double amount_stable = u->stable * buy_fraction;
+            buy_volume += buy_coin(u, coin, amount_stable);
+        }
     }
 
-    fprintf(
-        csv,
-        "tick,price,buy_volume,sell_volume,tick_fees,treasury,holders,total_coin,total_stable,circulating_supply,burned_supply,market_sentiment\n"
+    double imbalance = (buy_volume - sell_volume) / coin->liquidity;
+    double sentiment_price_effect = 0.005 * sentiment;
+
+    coin->price = coin->price * (
+        1.0 +
+        coin->price_sensitivity * imbalance +
+        sentiment_price_effect
     );
 
-    for (size_t t = 0; t < ticks; t++) {
-        double buy_volume = 0.0;
-        double sell_volume = 0.0;
-        double tick_fees = 0.0;
+    if (coin->price < 0.0001) {
+        coin->price = 0.0001;
+    }
 
-        size_t holders = 0;
-        double total_coin = 0.0;
-        double total_stable = 0.0;
+    coin->last_buy_volume = buy_volume;
+    coin->last_sell_volume = sell_volume;
+    coin->last_sentiment = sentiment;
+}
 
-        double market_sentiment = get_market_sentiment();
+size_t agents_get_count(Agents agents) {
+    return agents ? agents->count : 0;
+}
 
-        for (size_t i = 0; i < agents->count; i++) {
-            struct User *u = &agents->users[i];
+size_t agents_get_holders(Agents agents) {
+    if (agents == NULL || agents->users == NULL) return 0;
 
-            double profit = get_profit_ratio(u, coin->price);
+    size_t holders = 0;
 
-            double sell_prob = SELL_BASE_PROB;
-
-            if (u->coin > 0.0) {
-                double greed_effect = sigmoid(8.0 * (profit - 0.20)) * u->greed;
-                double fear_effect = sigmoid(10.0 * (-profit - 0.25)) * u->fear;
-                double bad_news_effect = sigmoid(-4.0 * market_sentiment) * u->fear;
-
-                sell_prob += 0.45 * greed_effect;
-                sell_prob += 0.35 * fear_effect;
-                sell_prob += 0.20 * bad_news_effect;
-            }
-
-            sell_prob = clamp(sell_prob, 0.0, 0.95);
-
-            double buy_prob = BUY_BASE_PROB;
-
-            if (u->stable > 0.0) {
-                double fomo_effect = sigmoid(4.0 * profit) * u->risk;
-                double good_news_effect = sigmoid(4.0 * market_sentiment) * u->interest;
-
-                buy_prob += 0.20 * fomo_effect;
-                buy_prob += 0.25 * good_news_effect;
-                buy_prob *= u->interest;
-            }
-
-            buy_prob = clamp(buy_prob, 0.0, 0.80);
-
-            if (u->coin > 0.0 && random01() < sell_prob) {
-                double sell_fraction = random01() * MAX_SELL_FRACTION;
-                double amount_coin = u->coin * sell_fraction;
-                double gross_value = amount_coin * coin->price;
-
-                tick_fees += sell_coin(u, coin, amount_coin);
-                sell_volume += gross_value;
-            }
-
-            if (u->stable > 0.0 && random01() < buy_prob) {
-                double buy_fraction = random01() * MAX_BUY_FRACTION;
-                double amount_stable = u->stable * buy_fraction;
-
-                tick_fees += buy_coin(u, coin, amount_stable);
-                buy_volume += amount_stable;
-            }
-
-            if (u->coin > 0.0) {
-                holders++;
-            }
-
-            total_coin += u->coin;
-            total_stable += u->stable;
-        }
-
-        double imbalance = (buy_volume - sell_volume) / coin->liquidity;
-        double sentiment_price_effect = 0.005 * market_sentiment;
-
-        coin->price = coin->price * (
-            1.0 +
-            coin->price_sensitivity * imbalance +
-            sentiment_price_effect
-        );
-
-        if (coin->price < 0.0001) {
-            coin->price = 0.0001;
-        }
-
-        fprintf(
-            csv,
-            "%zu,%.8f,%.8f,%.8f,%.8f,%.8f,%zu,%.8f,%.8f,%.8f,%.8f,%.8f\n",
-            t,
-            coin->price,
-            buy_volume,
-            sell_volume,
-            tick_fees,
-            coin->treasury_stable,
-            holders,
-            total_coin,
-            total_stable,
-            coin->circulating_supply,
-            coin->burned_supply,
-            market_sentiment
-        );
-
-        if (t % 100 == 0) {
-            printf(
-                "Tick %zu | %s Price: %.6f | Buy: %.2f | Sell: %.2f | Treasury: %.2f | Holders: %zu | Burned: %.4f | Sentiment: %.3f\n",
-                t,
-                coin->symbol,
-                coin->price,
-                buy_volume,
-                sell_volume,
-                coin->treasury_stable,
-                holders,
-                coin->burned_supply,
-                market_sentiment
-            );
+    for (size_t i = 0; i < agents->count; i++) {
+        if (agents->users[i].coin > 0.0) {
+            holders++;
         }
     }
 
-    fclose(csv);
+    return holders;
+}
+
+double btec_get_price(BTEc coin) {
+    return coin ? coin->price : 0.0;
+}
+
+double btec_get_treasury(BTEc coin) {
+    return coin ? coin->treasury_stable : 0.0;
+}
+
+double btec_get_burned_supply(BTEc coin) {
+    return coin ? coin->burned_supply : 0.0;
+}
+
+double btec_get_circulating_supply(BTEc coin) {
+    return coin ? coin->circulating_supply : 0.0;
+}
+
+double btec_get_total_supply(BTEc coin) {
+    return coin ? coin->total_supply : 0.0;
+}
+
+double btec_get_last_buy_volume(BTEc coin) {
+    return coin ? coin->last_buy_volume : 0.0;
+}
+
+double btec_get_last_sell_volume(BTEc coin) {
+    return coin ? coin->last_sell_volume : 0.0;
+}
+
+double btec_get_last_sentiment(BTEc coin) {
+    return coin ? coin->last_sentiment : 0.0;
+}
+
+const char *btec_get_name(BTEc coin) {
+    return coin ? coin->name : "";
+}
+
+const char *btec_get_symbol(BTEc coin) {
+    return coin ? coin->symbol : "";
 }
