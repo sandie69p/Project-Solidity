@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <math.h>
 #include <time.h>
 
@@ -12,6 +13,8 @@
 #define PARETO_ALPHA 1.7
 
 #define INITIAL_PRICE 1.0
+#define INITIAL_SUPPLY 100000000.0
+
 #define MARKET_LIQUIDITY 500000.0
 #define PRICE_SENSITIVITY 0.08
 
@@ -23,6 +26,7 @@
 
 #define BUY_FEE 0.003
 #define SELL_FEE 0.003
+#define BURN_RATE 0.20
 
 struct Wallet {
     unsigned char address[20];
@@ -46,6 +50,25 @@ struct User {
 struct Agents {
     size_t count;
     struct User *users;
+};
+
+struct BTEc {
+    char name[32];
+    char symbol[8];
+
+    double price;
+    double total_supply;
+    double circulating_supply;
+
+    double treasury_stable;
+    double burned_supply;
+
+    double buy_fee;
+    double sell_fee;
+    double burn_rate;
+
+    double liquidity;
+    double price_sensitivity;
 };
 
 static double random01(void) {
@@ -111,16 +134,37 @@ Agents init_agents(size_t count) {
         agents->users[i].risk = random01();
         agents->users[i].greed = random01();
         agents->users[i].fear = random01();
-
-        /*
-            Interesse verso il mercato.
-            Valori bassi = agente quasi inattivo.
-            Valori alti = agente più propenso a comprare.
-        */
         agents->users[i].interest = pow(random01(), 1.8);
     }
 
     return agents;
+}
+
+BTEc init_btec(void) {
+    BTEc coin = malloc(sizeof(struct BTEc));
+
+    if (coin == NULL) {
+        return NULL;
+    }
+
+    strcpy(coin->name, "BTEc");
+    strcpy(coin->symbol, "BTEC");
+
+    coin->price = INITIAL_PRICE;
+    coin->total_supply = INITIAL_SUPPLY;
+    coin->circulating_supply = 0.0;
+
+    coin->treasury_stable = 0.0;
+    coin->burned_supply = 0.0;
+
+    coin->buy_fee = BUY_FEE;
+    coin->sell_fee = SELL_FEE;
+    coin->burn_rate = BURN_RATE;
+
+    coin->liquidity = MARKET_LIQUIDITY;
+    coin->price_sensitivity = PRICE_SENSITIVITY;
+
+    return coin;
 }
 
 void free_agents(Agents agents) {
@@ -130,6 +174,10 @@ void free_agents(Agents agents) {
 
     free(agents->users);
     free(agents);
+}
+
+void free_btec(BTEc coin) {
+    free(coin);
 }
 
 static double get_profit_ratio(struct User *u, double price) {
@@ -144,39 +192,46 @@ static double get_market_sentiment(void) {
     double event = random01();
 
     if (event < 0.01) {
-        return random_range(0.50, 1.20);      // news molto positiva
+        return random_range(0.50, 1.20);
     }
 
     if (event < 0.03) {
-        return random_range(0.15, 0.50);      // news positiva
+        return random_range(0.15, 0.50);
     }
 
     if (event < 0.05) {
-        return random_range(-0.50, -0.15);    // news negativa
+        return random_range(-0.50, -0.15);
     }
 
     if (event < 0.06) {
-        return random_range(-1.20, -0.50);    // paura forte
+        return random_range(-1.20, -0.50);
     }
 
-    return random_range(-0.05, 0.05);         // rumore normale
+    return random_range(-0.05, 0.05);
 }
 
-static double buy_coin(struct User *u, double price, double amount_stable) {
+static double buy_coin(struct User *u, BTEc coin, double amount_stable) {
     if (amount_stable <= 0.0 || amount_stable > u->stable) {
         return 0.0;
     }
 
-    double fee = amount_stable * BUY_FEE;
+    double fee = amount_stable * coin->buy_fee;
     double net_stable = amount_stable - fee;
 
-    double bought_coin = net_stable / price;
+    double bought_coin = net_stable / coin->price;
+
+    if (coin->circulating_supply + bought_coin > coin->total_supply) {
+        return 0.0;
+    }
 
     double old_value = u->coin * u->avg_buy_price;
     double new_value = net_stable;
 
     u->coin += bought_coin;
     u->stable -= amount_stable;
+
+    coin->circulating_supply += bought_coin;
+    coin->treasury_stable += fee;
 
     if (u->coin > 0.0) {
         u->avg_buy_price = (old_value + new_value) / u->coin;
@@ -185,17 +240,24 @@ static double buy_coin(struct User *u, double price, double amount_stable) {
     return fee;
 }
 
-static double sell_coin(struct User *u, double price, double amount_coin) {
+static double sell_coin(struct User *u, BTEc coin, double amount_coin) {
     if (amount_coin <= 0.0 || amount_coin > u->coin) {
         return 0.0;
     }
 
-    double gross_stable = amount_coin * price;
-    double fee = gross_stable * SELL_FEE;
+    double gross_stable = amount_coin * coin->price;
+    double fee = gross_stable * coin->sell_fee;
     double net_stable = gross_stable - fee;
+
+    double burn_coin = amount_coin * coin->burn_rate;
+    double returned_coin = amount_coin - burn_coin;
 
     u->coin -= amount_coin;
     u->stable += net_stable;
+
+    coin->treasury_stable += fee;
+    coin->burned_supply += burn_coin;
+    coin->circulating_supply -= returned_coin;
 
     if (u->coin <= 0.0000001) {
         u->coin = 0.0;
@@ -205,8 +267,8 @@ static double sell_coin(struct User *u, double price, double amount_coin) {
     return fee;
 }
 
-void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
-    if (agents == NULL || agents->users == NULL) {
+void simulate_market(Agents agents, BTEc coin, size_t ticks, const char *csv_path) {
+    if (agents == NULL || agents->users == NULL || coin == NULL) {
         return;
     }
 
@@ -219,11 +281,8 @@ void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
 
     fprintf(
         csv,
-        "tick,price,buy_volume,sell_volume,fees,holders,total_coin,total_stable,market_sentiment\n"
+        "tick,price,buy_volume,sell_volume,tick_fees,treasury,holders,total_coin,total_stable,circulating_supply,burned_supply,market_sentiment\n"
     );
-
-    double price = INITIAL_PRICE;
-    double treasury_fees = 0.0;
 
     for (size_t t = 0; t < ticks; t++) {
         double buy_volume = 0.0;
@@ -239,7 +298,7 @@ void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
         for (size_t i = 0; i < agents->count; i++) {
             struct User *u = &agents->users[i];
 
-            double profit = get_profit_ratio(u, price);
+            double profit = get_profit_ratio(u, coin->price);
 
             double sell_prob = SELL_BASE_PROB;
 
@@ -271,9 +330,9 @@ void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
             if (u->coin > 0.0 && random01() < sell_prob) {
                 double sell_fraction = random01() * MAX_SELL_FRACTION;
                 double amount_coin = u->coin * sell_fraction;
-                double gross_value = amount_coin * price;
+                double gross_value = amount_coin * coin->price;
 
-                tick_fees += sell_coin(u, price, amount_coin);
+                tick_fees += sell_coin(u, coin, amount_coin);
                 sell_volume += gross_value;
             }
 
@@ -281,7 +340,7 @@ void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
                 double buy_fraction = random01() * MAX_BUY_FRACTION;
                 double amount_stable = u->stable * buy_fraction;
 
-                tick_fees += buy_coin(u, price, amount_stable);
+                tick_fees += buy_coin(u, coin, amount_stable);
                 buy_volume += amount_stable;
             }
 
@@ -293,45 +352,47 @@ void simulate_market(Agents agents, size_t ticks, const char *csv_path) {
             total_stable += u->stable;
         }
 
-        treasury_fees += tick_fees;
-
-        double imbalance = (buy_volume - sell_volume) / MARKET_LIQUIDITY;
-
-        /*
-            Il sentiment non cambia il prezzo direttamente in modo enorme.
-            Lo influenza leggermente, oltre a influenzare buy/sell probability.
-        */
+        double imbalance = (buy_volume - sell_volume) / coin->liquidity;
         double sentiment_price_effect = 0.005 * market_sentiment;
 
-        price = price * (1.0 + PRICE_SENSITIVITY * imbalance + sentiment_price_effect);
+        coin->price = coin->price * (
+            1.0 +
+            coin->price_sensitivity * imbalance +
+            sentiment_price_effect
+        );
 
-        if (price < 0.0001) {
-            price = 0.0001;
+        if (coin->price < 0.0001) {
+            coin->price = 0.0001;
         }
 
         fprintf(
             csv,
-            "%zu,%.8f,%.8f,%.8f,%.8f,%zu,%.8f,%.8f,%.8f\n",
+            "%zu,%.8f,%.8f,%.8f,%.8f,%.8f,%zu,%.8f,%.8f,%.8f,%.8f,%.8f\n",
             t,
-            price,
+            coin->price,
             buy_volume,
             sell_volume,
             tick_fees,
+            coin->treasury_stable,
             holders,
             total_coin,
             total_stable,
+            coin->circulating_supply,
+            coin->burned_supply,
             market_sentiment
         );
 
         if (t % 100 == 0) {
             printf(
-                "Tick %zu | Price: %.6f | Buy: %.2f | Sell: %.2f | Fees: %.2f | Holders: %zu | Sentiment: %.3f\n",
+                "Tick %zu | %s Price: %.6f | Buy: %.2f | Sell: %.2f | Treasury: %.2f | Holders: %zu | Burned: %.4f | Sentiment: %.3f\n",
                 t,
-                price,
+                coin->symbol,
+                coin->price,
                 buy_volume,
                 sell_volume,
-                treasury_fees,
+                coin->treasury_stable,
                 holders,
+                coin->burned_supply,
                 market_sentiment
             );
         }

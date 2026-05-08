@@ -4,10 +4,14 @@
 #include <stddef.h>
 
 typedef struct Agents *Agents;
+typedef struct BTEc *BTEc;
 
 Agents init_agents(size_t count);
-void free_agents(Agents agents);
+BTEc init_btec(void);
 
-void simulate_market(Agents agents, size_t ticks, const char *csv_path);
+void free_agents(Agents agents);
+void free_btec(BTEc coin);
+
+void simulate_market(Agents agents, BTEc coin, size_t ticks, const char *csv_path);
 
 #endif
